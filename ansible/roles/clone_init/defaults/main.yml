@@ -1,33 +1,34 @@
 ---
-# defaults/main.yml — clone_init SETTINGS: the identity a fresh golden-image
-# clone must be RE-STAMPED with during onboarding, plus network details and
-# the apply switch. Per-clone values (hostname, IP) are set in the inventory
-# host_vars; the rest are lab-wide and rarely change.
-# Consumed by tasks/main.yml.
+# =====================================================================
+# defaults/main.yml — clone_init SETTINGS
+# These are the DEFAULT values the role uses. Per-clone values (the new
+# hostname + IP) are set in inventory host_vars; the network values are
+# lab-wide and rarely change. Used by tasks/main.yml AND the netplan template.
+# =====================================================================
 
-# ---- TARGET IDENTITY — set PER CLONE (in inventory host_vars) -------
-# No safe default: each clone gets its own. Leave blank here and override
-# in inventories/<env>/host_vars/<host>.yml before onboarding.
-
-clone_init_target_hostname: ""                 # e.g. exodus-qa-app-01  (the new name)
-clone_init_target_ip: ""                       # e.g. 192.168.0.180     (the new static IP)
+# ---- TARGET IDENTITY — set PER CLONE in inventory host_vars ---------
+# Left blank ON PURPOSE: the safety check in tasks/main.yml refuses to run
+# until a real hostname + IP are provided for the specific clone.
+clone_init_target_hostname: ""     # the new name, e.g. exodus-observability-02
+clone_init_target_ip: ""           # the new fixed IP, e.g. 192.168.0.165
 
 # ---- NETWORK — lab-wide, rarely change -----------------------------
+# The network card is named differently per distro (ens160 on Red Hat,
+# ens33 on Ubuntu), so we AUTO-DETECT the card that currently has the
+# default route. If detection ever fails, fall back to ens160.
+clone_init_network_interface: "{{ ansible_default_ipv4.interface | default('ens160') }}"
+clone_init_network_prefix: 24               # /24 = a 256-address local network
+clone_init_network_gateway: "192.168.0.1"   # the router / gateway for other networks
+clone_init_network_dns: "192.168.0.157"     # the AD / DNS server (turns names into IPs)
+clone_init_network_search: "exodus.local"   # DNS search domain for short names; used by the netplan template
 
-clone_init_network_interface: "ens160"         # NIC / nmcli connection name on the fleet
-clone_init_network_prefix: 24                  # /24 subnet (192.168.0.0/24)
-clone_init_network_gateway: "192.168.0.1"      # lab gateway
-clone_init_network_dns: "192.168.0.157"        # AD/DNS (dns_resolver re-asserts this later)
+# ---- BOOT IP — the address the fresh clone first comes up on -------
+# Cleared from the control node's known_hosts so reconnecting after the
+# reboot is clean. A Red Hat clone boots on golden's .150; a Ubuntu clone
+# boots on DHCP, so OVERRIDE this per run when onboarding Ubuntu.
+clone_init_golden_ip: "192.168.0.150"
 
-# ---- GOLDEN — the stale identity to clear --------------------------
-
-clone_init_golden_ip: "192.168.0.150"          # IP a fresh clone boots on; cleared from the
-                                               # control node known_hosts so reconnect is clean
-clone_init_golden_machine_id: "22079c9599e34efe9689457600606413"   # golden's id; regenerate only if the clone still has this
-
-# ---- SWITCHES ------------------------------------------------------
-
-# true (real clone) = perform the re-stamp + reboot. Molecule sets this
-# false so the whole block skips in a container (not a real clone).
-# USED BY: tasks/main.yml (the `when:` guard on the re-stamp block).
+# ---- SWITCH --------------------------------------------------------
+# true  = real clone  -> do the re-stamp + reboot.
+# false = Molecule test container -> skip the whole re-stamp block.
 clone_init_apply: true

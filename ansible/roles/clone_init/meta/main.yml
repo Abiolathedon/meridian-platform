@@ -12,7 +12,10 @@ galaxy_info:
   platforms:                           # which operating systems this role supports
     - name: EL                         # EL = Enterprise Linux (RHEL / Rocky / Alma)
       versions:
-        - "9"                          # version 9 ONLY — RHEL-only (same baseline as the golden image)
+        - "9"                          # Rocky / RHEL 9 — the infra golden's family
+    - name: Ubuntu                     # Ubuntu (Debian family) — added in MER-016 (cross-distro)
+      versions:
+        - noble                        # 24.04 "Noble Numbat" — the observability golden
   galaxy_tags:                         # labels describing the role
     - provisioning
     - onboarding

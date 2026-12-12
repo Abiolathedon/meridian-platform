@@ -1,24 +1,30 @@
 ---
-# molecule.yml — WHERE and HOW to test clone_init: one throwaway Rocky 9
-# container (clone_init is RHEL-only), run the role, check it, bin it.
+# molecule.yml — WHERE and HOW to test clone_init: two throwaway containers,
+# one Rocky 9 (Red Hat family) and one Ubuntu 24.04 (Debian family), so we
+# prove the role loads cleanly on BOTH distros. Run the role, check it, bin them.
 
 driver:
-  name: podman                      # use a Podman container as the test box
+  name: podman                      # use Podman (rootless containers) as the test boxes
 
 platforms:
-  - name: rocky9                    # RHEL-family only
-    image: docker.io/geerlingguy/docker-rockylinux9-ansible:latest
-    pre_build_image: true
-    command: /usr/sbin/init         # boot systemd, like a real server
-    systemd: always
+  - name: rocky9                    # test box #1 — Red Hat family
+    image: docker.io/geerlingguy/docker-rockylinux9-ansible:latest   # fully-qualified so Podman knows the registry
+    pre_build_image: true           # use the image as-is (already systemd-ready)
+    command: /usr/sbin/init         # boot systemd (PID 1) inside the container
+    systemd: always                 # wire up the cgroup bits systemd needs
+  - name: ubuntu2404                # test box #2 — Debian family (added in MER-016)
+    image: docker.io/geerlingguy/docker-ubuntu2404-ansible:latest    # fully-qualified Ubuntu 24.04 image
+    pre_build_image: true           # use the image as-is
+    command: /usr/sbin/init         # Ubuntu 24.04 resolves this to systemd too (usrmerge)
+    systemd: always                 # wire up the systemd requirements
 
 provisioner:
   name: ansible
   inventory:
     group_vars:
       all:
-        # A container can't be renamed, re-keyed, re-IP'd or rebooted — and it
-        # isn't a real clone. Flip the role's switch OFF (it's true in defaults)
-        # so the whole re-stamp block skips and we just prove the role parses
-        # and loads. The real re-stamp runs on an actual fresh clone.
+        # A container can't be renamed, re-keyed, re-IP'd or rebooted, and it isn't
+        # a real clone — so turn the role's master switch OFF here (it's 'true' in
+        # defaults/main.yml). The whole re-stamp block then skips, and we just prove
+        # the role loads cleanly on BOTH distros. The real re-stamp runs on a fresh clone.
         clone_init_apply: false
