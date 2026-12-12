@@ -15,7 +15,7 @@ galaxy_info:
         - "9"                          # Rocky / RHEL 9 — the infra golden's family
     - name: Ubuntu                     # Ubuntu (Debian family) — added in MER-016 (cross-distro)
       versions:
-        - noble                        # 24.04 "Noble Numbat" — the observability golden
+        - all                          # all Ubuntu versions (schema rejects codename noble)
   galaxy_tags:                         # labels describing the role
     - provisioning
     - onboarding
