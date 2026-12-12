@@ -1,130 +1,169 @@
 ---
 # =====================================================================
-# tasks/main.yml — clone_init: re-stamp a fresh clone's identity, then reboot.
-# Runs in Play 1 (connected to the clone on golden's .150 as exodus-admin).
-# Guarded by clone_init_apply so Molecule can skip it in a container.
+# tasks/main.yml — clone_init
+# JOB: take a fresh copy (clone) of a golden image and give it its OWN identity
+#      (name, machine-id, SSH keys, IP), then reboot so the new identity sticks.
+# CROSS-DISTRO: Red Hat sets the IP with NetworkManager (nmcli);
+#               Ubuntu/Debian sets it with netplan. Everything else is shared.
+# WHEN IT RUNS: Play 1 of onboard-clone.yml, connected to the fresh clone.
+# SAFETY: the whole thing is skipped unless clone_init_apply is true
+#         (Molecule sets it false so nothing re-stamps inside a test container).
 # =====================================================================
 
 - name: Re-stamp the clone identity
-  when: clone_init_apply | bool          # true = real clone; false (Molecule) = skip the whole block
-  become: true                           # all tasks below edit system files -> need root
-  block:                                 # one guard (when + become) covers every task inside
+  when: clone_init_apply | bool          # only run on a REAL clone; Molecule sets this false and skips it all
+  become: true                           # everything below edits system files, so we need root (sudo)
+  block:                                 # 'block' groups tasks so the when + become above cover them all
 
-    # ---- 1. SAFETY: never re-stamp to a blank identity ------------
+    # ---- 1. SAFETY: refuse to run without a target name + IP ------
     - name: Fail early if the target hostname or IP is not set
-      ansible.builtin.assert:            # assert = stop the play if a condition is false
-        that:                            # ALL of these must be true to continue
-          - clone_init_target_hostname | length > 0   # hostname must not be empty
-          - clone_init_target_ip | length > 0         # IP must not be empty
-        fail_msg: >-                     # shown if a check fails
+      ansible.builtin.assert:            # 'assert' stops the play if the checks below are not true
+        that:
+          - clone_init_target_hostname | length > 0   # the new hostname must be filled in
+          - clone_init_target_ip | length > 0         # the new IP must be filled in
+        fail_msg: >-                     # message shown if a check fails
           clone_init_target_hostname and clone_init_target_ip must be set
           in the clone's inventory host_vars before onboarding.
-        success_msg: "Target identity provided — proceeding with re-stamp."   # shown if all pass
+        success_msg: "Target identity provided — proceeding with re-stamp."   # shown when both are present
 
-    # ---- 2. HOSTNAME ----------------------------------------------
+    # ---- 2. HOSTNAME: give the box its new name ------------------
     - name: Set the hostname
-      ansible.builtin.hostname:          # writes /etc/hostname + updates the running system
-        name: "{{ clone_init_target_hostname }}"   # the new unique name (from host_vars)
+      ansible.builtin.hostname:          # changes the name now AND in /etc/hostname (sticks after reboot)
+        name: "{{ clone_init_target_hostname }}"   # the new name, e.g. exodus-observability-02 (from host_vars)
 
-    # ---- 3. MACHINE-ID --------------------------------------------
-    - name: Read the current machine-id
-      ansible.builtin.command: cat /etc/machine-id   # read this host's current fingerprint
-      register: clone_init_current_machine_id        # save it to compare against golden's
-      changed_when: false                            # reading never counts as a change
-      check_mode: false                              # run even under --check so we have data
+    # ---- 3. MACHINE-ID: give the box a new unique fingerprint ----
+    # Every Linux box has a unique id in /etc/machine-id. A clone starts with the
+    # golden's id, so we make a fresh one. A 'marker file' makes this run only once,
+    # and it works on ANY golden (Red Hat or Ubuntu).
+    - name: Check whether the machine-id was already regenerated
+      ansible.builtin.stat:              # 'stat' just looks at a file; it changes nothing
+        path: /etc/.clone_init_machine_id_done   # our marker: if this exists, this step is already done
+      register: clone_init_mid_marker    # remember the result (does the marker exist?)
 
-    - name: Regenerate the machine-id (only if it still matches golden)
-      when: clone_init_current_machine_id.stdout == clone_init_golden_machine_id   # i.e. still a fresh clone
-      block:                             # group the tasks below under that one condition
-
-        - name: Remove the inherited machine-id files
+    - name: Regenerate the machine-id (first run only)
+      when: not clone_init_mid_marker.stat.exists   # skip the whole thing if the marker is already there
+      block:
+        - name: Delete the inherited machine-id files
           ansible.builtin.file:
-            path: "{{ item }}"           # delete each path in the loop
-            state: absent                # absent = make sure the file is gone
+            path: "{{ item }}"           # delete each file in the list below
+            state: absent                # 'absent' = make sure it's gone
           loop:
-            - /etc/machine-id            # the main fingerprint file
-            - /var/lib/dbus/machine-id   # dbus's copy of it (may not exist on all images)
+            - /etc/machine-id            # the real fingerprint file
+            - /var/lib/dbus/machine-id   # a second copy some systems keep (may be a link, or missing)
 
-        - name: Generate a fresh machine-id
-          ansible.builtin.command: systemd-machine-id-setup   # make a brand-new unique id
-          changed_when: true             # always writes a new id -> report a change
+        - name: Create a brand-new machine-id
+          ansible.builtin.command: systemd-machine-id-setup   # the tool that writes a fresh unique id
+          changed_when: true             # this always makes a change, so report it
 
-        # Some RHEL images have no /var/lib/dbus/machine-id — dbus just reads
-        # /etc/machine-id directly. Only make the symlink if that folder exists,
-        # so we don't fail on images (like this golden) that don't use it.
-        - name: Check whether the dbus machine-id folder exists
+        - name: Check if the dbus machine-id folder exists
           ansible.builtin.stat:
-            path: /var/lib/dbus          # the folder dbus would keep its own copy in
-          register: clone_init_dbus_dir  # .stat.exists tells us if it's there
+            path: /var/lib/dbus          # some images don't have this folder at all
+          register: clone_init_dbus_dir  # remember whether it's there
 
-        - name: Keep dbus's machine-id in sync with /etc/machine-id
+        - name: Point the dbus copy at the real machine-id
           ansible.builtin.file:
-            src: /etc/machine-id                 # the real fingerprint file
-            dest: /var/lib/dbus/machine-id       # dbus's copy points at it...
-            state: link                          # ...as a symlink (so they can't drift apart)
+            src: /etc/machine-id                 # the real file
+            dest: /var/lib/dbus/machine-id       # the second copy becomes a shortcut (symlink) to it
+            state: link                          # 'link' = a symlink so the two can't disagree
             force: true                          # replace whatever is there now
-          when: clone_init_dbus_dir.stat.exists  # skip entirely if this image doesn't use it
+          when: clone_init_dbus_dir.stat.exists  # only if that folder exists
 
-    # ---- 4. SSH HOST KEYS -----------------------------------------
-    - name: Check whether host keys have already been regenerated
-      ansible.builtin.stat:              # stat = inspect a path (changes nothing)
-        path: /etc/ssh/.clone_init_rekeyed       # our marker file
-      register: clone_init_rekey_marker          # holds .stat.exists (true/false)
+        - name: Leave a marker so this never runs again
+          ansible.builtin.file:
+            path: /etc/.clone_init_machine_id_done   # create the marker we checked at the top
+            state: touch                 # 'touch' = create an empty file
+            mode: "0600"                 # only root can read/write it
+
+    # ---- 4. SSH HOST KEYS: give the box its own SSH identity -----
+    # A clone also inherits the golden's SSH host keys (its crypto fingerprint).
+    # We delete them and make fresh ones — again only once, guarded by a marker.
+    - name: Check whether the SSH host keys were already regenerated
+      ansible.builtin.stat:
+        path: /etc/ssh/.clone_init_rekeyed       # the marker for this step
+      register: clone_init_rekey_marker
 
     - name: Regenerate the SSH host keys (first run only)
-      when: not clone_init_rekey_marker.stat.exists   # skip entirely once the marker exists
-      block:                             # group the re-key tasks under that condition
-
+      when: not clone_init_rekey_marker.stat.exists   # skip if already done
+      block:
         - name: Find the inherited host-key files
-          ansible.builtin.find:          # find = list files (file module can't use a * wildcard)
-            paths: /etc/ssh              # directory to search
+          ansible.builtin.find:          # 'find' lists files (the file module can't use a * wildcard)
+            paths: /etc/ssh              # look in this folder
             patterns: "ssh_host_*"       # match every host-key file (public + private)
-          register: clone_init_old_hostkeys        # .files = the list to delete below
+          register: clone_init_old_hostkeys        # the list of files to delete
 
-        - name: Remove the inherited host-key files
+        - name: Delete the inherited host-key files
           ansible.builtin.file:
-            path: "{{ item.path }}"      # each file record returned by find
-            state: absent                # delete it
-          loop: "{{ clone_init_old_hostkeys.files }}"   # loop over the found files
+            path: "{{ item.path }}"      # delete each file the find returned
+            state: absent
+          loop: "{{ clone_init_old_hostkeys.files }}"
           loop_control:
-            label: "{{ item.path }}"     # log just the path (not the whole record)
+            label: "{{ item.path }}"     # keep the log tidy: show just the path
 
-        - name: Generate fresh host keys
-          ansible.builtin.command: ssh-keygen -A   # make new keys for all default types
-          changed_when: true             # always creates keys -> report a change
+        - name: Create fresh SSH host keys
+          ansible.builtin.command: ssh-keygen -A   # makes new keys of all the default types
+          changed_when: true
 
-        - name: Drop the marker so this never runs again
+        - name: Leave a marker so this never runs again
           ansible.builtin.file:
-            path: /etc/ssh/.clone_init_rekeyed     # the marker we checked at the top
-            state: touch                 # touch = create an empty file
-            mode: "0600"                 # root read/write only
+            path: /etc/ssh/.clone_init_rekeyed   # create this marker file (step 4 checks for it at the top)
+            state: touch                         # 'touch' = create an empty file — its presence IS the signal
+            mode: "0600"                         # only root can read/write it
 
-    # ---- 5. STATIC IP ---------------------------------------------
-    # We write the profile only; we do NOT activate it (that would drop our
-    # .150 session). The reboot (step 7) brings the new IP up.
-    - name: Write this host's static IP into the connection profile
-      community.general.nmcli:           # manages NetworkManager connections
-        conn_name: "{{ clone_init_network_interface }}"   # the profile name (ens160)
-        type: ethernet                   # a wired connection
-        ip4: "{{ clone_init_target_ip }}/{{ clone_init_network_prefix }}"   # e.g. 192.168.0.180/24
-        gw4: "{{ clone_init_network_gateway }}"           # e.g. 192.168.0.1
+    # ---- 5. STATIC IP: give the box its fixed address -------------
+    # We only WRITE the new address here; we do NOT switch to it yet (that would
+    # cut our current connection). The reboot in step 7 brings the new IP up.
+    # The HOW differs per distro, so there are two versions and we pick one.
+
+    # 5a. Red Hat way — NetworkManager (unchanged; only runs on Red Hat / Rocky).
+    - name: Write the static IP with NetworkManager (Red Hat family)
+      community.general.nmcli:           # 'nmcli' module = manage NetworkManager connections
+        conn_name: "{{ clone_init_network_interface }}"   # the network card / profile name
+        type: ethernet                   # a normal wired connection
+        ip4: "{{ clone_init_target_ip }}/{{ clone_init_network_prefix }}"   # the fixed IP + /24
+        gw4: "{{ clone_init_network_gateway }}"           # the gateway (router)
         dns4:
-          - "{{ clone_init_network_dns }}"                # e.g. 192.168.0.157 (AD DNS)
-        state: present                   # ensure the profile holds these settings
+          - "{{ clone_init_network_dns }}"                # the DNS server (AD, .157)
+        state: present                   # make sure the profile holds these settings
+      when: ansible_os_family == "RedHat"                 # ONLY on Red Hat family
 
-    # ---- 6. CLEAR THE STALE GOLDEN IP FROM known_hosts ------------
-    - name: Remove the stale golden IP from the control node's known_hosts
-      ansible.builtin.known_hosts:       # manages entries in ~/.ssh/known_hosts
-        name: "{{ clone_init_golden_ip }}"   # 192.168.0.150
-        state: absent                    # delete this host's entry
-      delegate_to: localhost             # run on the CONTROL NODE, not the clone
-      become: false                      # edit the login user's known_hosts, not root's
+    # 5b. Ubuntu way — netplan (new; only runs on Ubuntu / Debian).
+    - name: Set the static IP with netplan (Debian family)
+      when: ansible_os_family == "Debian"                 # ONLY on Ubuntu / Debian
+      block:
+        - name: Turn cloud-init off so it stops changing the network
+          ansible.builtin.copy:          # 'copy' here just creates a small flag file
+            dest: /etc/cloud/cloud-init.disabled   # if this file exists, cloud-init does nothing at boot
+            content: ""                  # the file can be empty — only its presence matters
+            force: false                 # create it only if missing (so re-runs don't keep 'changing' it)
+            mode: "0644"
 
-    # ---- 7. REBOOT ------------------------------------------------
-    # Host returns on its NEW IP, so the .150 session WILL drop — expected.
-    # We fire-and-forget; Play 2 reconnects on the new IP.
-    - name: Reboot to apply the new identity (connection WILL drop — expected)
-      ansible.builtin.shell: "sleep 2 && /sbin/shutdown -r now 'clone_init re-stamp'"   # sleep lets the task return first
+        - name: Write our netplan config from the template
+          ansible.builtin.template:      # 'template' fills in the {{ }} parts and writes the file
+            src: netplan-static.yaml.j2  # the template -> templates/netplan-static.yaml.j2
+            dest: /etc/netplan/01-exodus-static.yaml   # where it lands on the server
+            mode: "0600"                 # netplan demands root-only permissions
+
+        - name: Delete the old DHCP netplan file
+          ansible.builtin.file:
+            path: /etc/netplan/50-cloud-init.yaml   # the auto-made 'ask for any address' file
+            state: absent                # remove it so ONLY our fixed-address file is left
+
+        - name: Check the netplan config is valid (does not apply it yet)
+          ansible.builtin.command: netplan generate   # catches typos now; the reboot actually applies it
+          changed_when: false            # this only checks, so it never counts as a change
+
+    # ---- 6. CLEAN UP: forget the clone's old key on the control node ----
+    - name: Remove the stale boot IP from the control node's known_hosts
+      ansible.builtin.known_hosts:       # edits ~/.ssh/known_hosts (the 'servers I trust' list)
+        name: "{{ clone_boot_ip | default(clone_init_golden_ip) }}"   # boot IP: Ubuntu via clone_boot_ip; else RedHat .150
+        state: absent                    # forget it, so reconnecting after the reboot is clean
+      delegate_to: localhost             # run this on the CONTROL NODE, not on the clone
+      become: false                      # edit OUR user's known_hosts, not root's
+
+    # ---- 7. REBOOT: restart so the new identity + IP take effect ---
+    - name: Reboot to apply everything (the connection WILL drop — that's expected)
+      ansible.builtin.shell: "sleep 2 && /sbin/shutdown -r now 'clone_init re-stamp'"   # wait 2s so the task reports back, then reboot
       async: 1                           # start it in the background...
-      poll: 0                            # ...and don't wait for it to finish
+      poll: 0                            # ...and don't wait for it (the box is going down anyway)
       changed_when: true                 # a reboot is always a change
+      when: not ansible_check_mode       # skip in a --check dry-run (async + check mode isn't allowed)

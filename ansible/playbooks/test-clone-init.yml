@@ -1,0 +1,26 @@
+---
+# playbooks/test-clone-init.yml
+# RE-STAMP-ONLY playbook — runs clone_init (identity re-stamp) on a fresh clone
+# of EITHER distro: RHEL sets its IP with nmcli, Ubuntu with netplan.
+# It runs ONLY the re-stamp — NONE of the config roles (baseline, users,
+# dns_resolver, ad_join, parity_check) — so it is SAFE on an Ubuntu clone
+# (whose full onboarding isn't cross-distro yet) and handy for re-testing
+# clone_init after any change.
+#
+# HOW TO RUN (from the ansible/ dir):
+#   ansible-playbook -i inventories/dev playbooks/test-clone-init.yml -e onboard_host=<host>
+
+- name: "Run clone_init re-stamp only (RHEL + Ubuntu)"
+  # WHICH host this runs on — supply it at run time:  -e onboard_host=<clone-name>
+  # If omitted, it falls back to the fake name "onboard_clone", which matches NO
+  # real host, so the play safely does nothing instead of hitting a live box.
+  hosts: "{{ onboard_host | default('onboard_clone') }}"
+  become: true                          # the re-stamp edits system files, so we need root
+  gather_facts: true                    # clone_init reads ansible_os_family to pick RHEL vs Ubuntu
+  vars:
+    ansible_host: "{{ clone_boot_ip | default('192.168.0.150') }}"   # clone's BOOT ip: RHEL .150 default; Ubuntu overrides with its DHCP ip
+    ansible_user: exodus-admin          # a fresh clone only has the golden's exodus-admin (svc-ansible-<env> comes later)
+    ansible_ssh_private_key_file: "/home/exodus-admin/.ssh/id_ed25519_exodus"   # golden's inherited bootstrap key
+    ansible_ssh_common_args: "-o StrictHostKeyChecking=accept-new"   # trust the host key on first contact
+  roles:
+    - clone_init                        # the ONLY thing it runs: re-stamp identity, then reboot

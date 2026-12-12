@@ -1,0 +1,18 @@
+# {{ ansible_managed }}
+# This file gives an Ubuntu/Debian clone a FIXED network address (a static IP).
+# Ansible fills in the placeholder parts for each server; netplan reads it on boot.
+network:                                 # the whole network section
+  version: 2                             # netplan file format (always 2)
+  ethernets:                             # settings for wired network cards
+    {{ clone_init_network_interface }}:  # this server's network card name (e.g. ens33)
+      dhcp4: false                       # OFF: do NOT ask for an automatic address — use a fixed one
+      addresses:                         # the fixed address for this card
+        - {{ clone_init_target_ip }}/{{ clone_init_network_prefix }}   # this server's IP + /24 network size
+      routes:                            # how this server reaches other networks
+        - to: default                    # "default" = anywhere outside the local network
+          via: {{ clone_init_network_gateway }}   # send it out through the gateway (the router)
+      nameservers:                       # which server turns names into IPs (DNS)
+        addresses:
+          - {{ clone_init_network_dns }} # the AD / DNS server (192.168.0.157)
+        search:                          # domain auto-added to short names
+          - {{ clone_init_network_search }}   # so "exodus-ad-01" resolves to "exodus-ad-01.exodus.local"

@@ -1,22 +1,31 @@
 ---
-# verify.yml — the check after the role. In a container the re-stamp block is
-# skipped (apply is false), so there's nothing on the host to verify — those
-# results come from the real-clone run. We confirm the role's defaults load
-# and hold the expected golden-reference values.
+# verify.yml — the check AFTER the role runs in the test containers.
+#
+# Because clone_init_apply is false (see molecule.yml), the whole re-stamp block
+# is SKIPPED. So the two "done" marker files the role normally drops must NOT
+# exist. If they're absent, we've proven the safety switch works and the role
+# loads on this distro. (The real re-stamp — new hostname, IP, keys — is proven
+# on an actual fresh clone, not in a container.)
 
 - name: Verify
-  hosts: all
-  gather_facts: false
+  hosts: all                         # runs on EVERY test box (rocky9 AND ubuntu2404)
+  gather_facts: false                # we don't need system facts for simple file checks
   tasks:
 
-    - name: Load the role's default variables from its defaults file
-      ansible.builtin.include_vars:
-        file: "{{ playbook_dir }}/../../defaults/main.yml"
+    - name: Look for the machine-id marker (it should NOT be here)
+      ansible.builtin.stat:          # 'stat' just inspects a path; it changes nothing
+        path: /etc/.clone_init_machine_id_done   # marker the role drops AFTER regenerating machine-id
+      register: machine_id_marker    # remember whether it exists
 
-    - name: Confirm the clone_init defaults are what we expect
-      ansible.builtin.assert:
+    - name: Look for the SSH re-key marker (it should NOT be here)
+      ansible.builtin.stat:
+        path: /etc/ssh/.clone_init_rekeyed       # marker the role drops AFTER regenerating SSH host keys
+      register: ssh_rekey_marker     # remember whether it exists
+
+    - name: Confirm the re-stamp block was correctly skipped
+      ansible.builtin.assert:        # 'assert' fails the test if a check below is false
         that:
-          - clone_init_golden_ip == "192.168.0.150"
-          - clone_init_golden_machine_id == "22079c9599e34efe9689457600606413"
-        fail_msg: "clone_init defaults are wrong or missing"
-        success_msg: "clone_init defaults resolved correctly (smoke test passed)"
+          - not machine_id_marker.stat.exists    # absent = machine-id step did NOT run (correct in a container)
+          - not ssh_rekey_marker.stat.exists     # absent = SSH re-key step did NOT run (correct in a container)
+        fail_msg: "A re-stamp marker exists — the apply=false skip did NOT work."
+        success_msg: "No re-stamp markers present — role loaded and correctly skipped on this distro."
